@@ -18,7 +18,14 @@
  */
 
 #include <QApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QIcon>
+#include <QPointer>
+#include <QQuickWindow>
+#include <QTimer>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QQmlApplicationEngine>
 #include <QQmlEngine>
 #include <QSettings>
@@ -57,6 +64,58 @@ static void applyIconTheme()
     QIcon::setFallbackThemeName(QStringLiteral("hicolor"));
 }
 
+// A mailto: link (RFC 6068) as a draft for the composer: "mailto:ana@x.com?cc=...&subject=...&body=..."
+static QVariantMap mailtoDraft(const QString &link)
+{
+    const QUrl url(link);
+    if (url.scheme().compare(QLatin1String("mailto"), Qt::CaseInsensitive) != 0)
+        return {};
+
+    QStringList to;
+    const QString path = url.path(QUrl::FullyDecoded);
+    if (!path.isEmpty())
+        to << path;
+
+    QVariantMap draft;
+    const QUrlQuery query(url);
+    for (const auto &item : query.queryItems(QUrl::FullyDecoded)) {
+        const QString key = item.first.toLower();
+        if (key == QLatin1String("to"))
+            to << item.second;
+        else if (key == QLatin1String("cc") || key == QLatin1String("subject") || key == QLatin1String("body"))
+            draft.insert(key, item.second);
+    }
+    draft.insert(QStringLiteral("to"), to.join(QStringLiteral(", ")));
+    return draft;
+}
+
+// One window: launching Mail again (or a mailto: link) goes to the running one
+class MailWindowService : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "com.lingmo.Mail.Window")
+
+public:
+    QPointer<QQuickWindow> window;
+
+public Q_SLOTS:
+    Q_SCRIPTABLE void activate()
+    {
+        if (!window)
+            return;
+        window->show();
+        window->raise();
+        window->requestActivate();
+    }
+    Q_SCRIPTABLE void compose(const QString &link)
+    {
+        activate();
+        const QVariantMap draft = mailtoDraft(link);
+        if (window && !draft.isEmpty())
+            QMetaObject::invokeMethod(window, "compose", Q_ARG(QVariant, draft));
+    }
+};
+
 int main(int argc, char *argv[])
 {
     // Background reminders (XDG autostart): no window, no QML
@@ -69,6 +128,26 @@ int main(int argc, char *argv[])
 #endif
 
     QApplication app(argc, argv);
+
+    // Exec=lingmo-mail %u: a mailto: link from a browser or another app
+    QString mailto;
+    for (const QString &arg : app.arguments().mid(1)) {
+        if (arg.startsWith(QLatin1String("mailto:"), Qt::CaseInsensitive))
+            mailto = arg;
+    }
+
+    const QString service = QStringLiteral("com.lingmo.Mail.Window");
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (bus.isConnected() && !bus.registerService(service)) {
+        QDBusMessage call = QDBusMessage::createMethodCall(service, QStringLiteral("/Window"), service,
+                                                           mailto.isEmpty() ? QStringLiteral("activate")
+                                                                            : QStringLiteral("compose"));
+        if (!mailto.isEmpty())
+            call << mailto;
+        if (bus.call(call, QDBus::Block, 3000).type() == QDBusMessage::ReplyMessage)
+            return 0;
+    }
+
     app.setOrganizationName(QStringLiteral("lingmoos"));
     app.setApplicationName(QStringLiteral("lingmo-mail"));
     app.setApplicationDisplayName(QObject::tr("E-mail"));
@@ -88,5 +167,14 @@ int main(int argc, char *argv[])
         return 1;
 
     mail.reloadAccounts();
+
+    MailWindowService windowService;
+    windowService.window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    bus.registerObject(QStringLiteral("/Window"), &windowService, QDBusConnection::ExportScriptableSlots);
+    if (!mailto.isEmpty())
+        QTimer::singleShot(0, &windowService, [&windowService, mailto] { windowService.compose(mailto); });
+
     return app.exec();
 }
+
+#include "main.moc"
