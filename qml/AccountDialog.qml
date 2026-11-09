@@ -84,7 +84,8 @@ MailPopup {
 
     function next() {
         errorText = ""
-        if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(emailField.text.trim())) {
+        // Domain labels only: a typo like "net,br" must not reach the server as a login
+        if (!/^[^\s@<>,;:"()\[\]]+@(?:[^\s@<>,;:"()\[\].]+\.)+[^\s@<>,;:"()\[\].]{2,}$/.test(emailField.text.trim())) {
             errorText = qsTr("Informe um endereço de e-mail válido.")
             return
         }
