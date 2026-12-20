@@ -232,27 +232,94 @@ def auth_bytes(user, token):
     return f'user={user}\x01auth=Bearer {token}\x01\x01'.encode()
 
 
+class ConnectError(ValueError):
+    """A connection that didn't get past the login. The text is ours (which
+    server, which step), never the server's answer."""
+    def __init__(self, message, refused=False):
+        super().__init__(message)
+        self.refused = refused   # the server answered: wrong user or password
+
+
+def connect_error(exc, a, key):
+    where = f"{a[key + 'Host']}:{a[key + 'Port']}"
+    server = f"O servidor de {'recebimento' if key == 'incoming' else 'envio (SMTP)'} ({where})"
+    if isinstance(exc, smtplib.SMTPAuthenticationError) or (isinstance(exc, AUTH_ERRORS) and not isinstance(exc, IMAP_ABORT)):
+        return ConnectError(f'{server} recusou o usuário ou a senha.', refused=True)
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return ConnectError(f'{server} apresentou um certificado que não é válido.')
+    if isinstance(exc, ssl.SSLError):
+        return ConnectError(f'{server} não aceitou a conexão segura. Confira a porta e a segurança (TLS ou STARTTLS).')
+    if isinstance(exc, smtplib.SMTPNotSupportedError):
+        return ConnectError(f'{server} não oferece STARTTLS ou login nesta porta.')
+    if isinstance(exc, socket.gaierror):
+        return ConnectError(f'{server} não foi encontrado. Confira o endereço e a conexão.')
+    if isinstance(exc, TimeoutError):
+        return ConnectError(f'{server} demorou para responder. Confira a porta e a segurança (TLS ou STARTTLS).')
+    if isinstance(exc, ConnectionRefusedError):
+        return ConnectError(f'{server} recusou a conexão. Confira a porta.')
+    if isinstance(exc, (OSError, EOFError, IMAP_ABORT, smtplib.SMTPException)):
+        return ConnectError(f'{server} encerrou a conexão. Confira a porta e a segurança (TLS ou STARTTLS) e tente de novo.')
+    return exc
+
+
+def imap_login(c, user, password):
+    # imaplib only sends ASCII by default: a password with an accent never left
+    c._encoding = 'utf-8'
+    c.login(user, password)
+
+
+def smtp_login(c, user, password):
+    if (user + password).isascii():
+        c.login(user, password)
+        return
+    # smtplib's login is ASCII only; the same two mechanisms, in UTF-8
+    c.ehlo_or_helo_if_needed()
+    offered = c.esmtp_features.get('auth', '').upper().split()
+    b64 = lambda text: base64.b64encode(text.encode()).decode()
+    if 'PLAIN' in offered:
+        code, answer = c.docmd('AUTH', 'PLAIN ' + b64(f'\0{user}\0{password}'))
+    elif 'LOGIN' in offered:
+        code, answer = c.docmd('AUTH', 'LOGIN ' + b64(user))
+        if code == 334:
+            code, answer = c.docmd(b64(password))
+    else:
+        raise smtplib.SMTPNotSupportedError('AUTH')
+    if code not in (235, 503):
+        raise smtplib.SMTPAuthenticationError(code, answer)
+
+
 @contextlib.contextmanager
 def incoming(a, password, oauth):
     c = None
     try:
-        if a['protocol'] == 'imap':
-            if a['incomingSecurity'] == 'tls':
-                c = imaplib.IMAP4_SSL(a['incomingHost'], a['incomingPort'], ssl_context=TLS, timeout=25)
+        if a['protocol'] != 'imap' and oauth:
+            raise ValueError('Use IMAP para uma conta Google conectada por OAuth.')
+        try:
+            if a['protocol'] == 'imap':
+                if a['incomingSecurity'] == 'tls':
+                    c = imaplib.IMAP4_SSL(a['incomingHost'], a['incomingPort'], ssl_context=TLS, timeout=25)
+                else:
+                    c = imaplib.IMAP4(a['incomingHost'], a['incomingPort'], timeout=25); c.starttls(ssl_context=TLS)
             else:
-                c = imaplib.IMAP4(a['incomingHost'], a['incomingPort'], timeout=25); c.starttls(ssl_context=TLS)
-            if oauth:
+                if a['incomingSecurity'] == 'tls':
+                    c = poplib.POP3_SSL(a['incomingHost'], a['incomingPort'], context=TLS, timeout=25)
+                else:
+                    c = poplib.POP3(a['incomingHost'], a['incomingPort'], timeout=25); c.stls(context=TLS)
+        except AUTH_ERRORS as exc:
+            # Nothing was sent yet: not a refused password
+            raise (connect_error(exc, a, 'incoming') if isinstance(exc, IMAP_ABORT) else
+                   connect_error(ssl.SSLError(), a, 'incoming')) from None
+        except Exception as exc:
+            raise connect_error(exc, a, 'incoming') from None
+        try:
+            if a['protocol'] != 'imap':
+                c.user(a['username']); c.pass_(password)
+            elif oauth:
                 c.authenticate('XOAUTH2', lambda _: auth_bytes(a['username'], password))
             else:
-                c.login(a['username'], password)
-        else:
-            if oauth:
-                raise ValueError('Use IMAP para uma conta Google conectada por OAuth.')
-            if a['incomingSecurity'] == 'tls':
-                c = poplib.POP3_SSL(a['incomingHost'], a['incomingPort'], context=TLS, timeout=25)
-            else:
-                c = poplib.POP3(a['incomingHost'], a['incomingPort'], timeout=25); c.stls(context=TLS)
-            c.user(a['username']); c.pass_(password)
+                imap_login(c, a['username'], password)
+        except Exception as exc:
+            raise connect_error(exc, a, 'incoming') from None
         yield c
     finally:
         if c:
@@ -266,15 +333,18 @@ def incoming(a, password, oauth):
 def outgoing(a, password, oauth):
     c = None
     try:
-        if a['smtpSecurity'] == 'tls':
-            c = smtplib.SMTP_SSL(a['smtpHost'], a['smtpPort'], timeout=25, context=TLS)
-        else:
-            c = smtplib.SMTP(a['smtpHost'], a['smtpPort'], timeout=25)
-            c.ehlo(); c.starttls(context=TLS); c.ehlo()
-        if oauth:
-            c.auth('XOAUTH2', lambda challenge=None: auth_bytes(a['smtpUsername'], password).decode() if challenge is None else '')
-        else:
-            c.login(a['smtpUsername'], password)
+        try:
+            if a['smtpSecurity'] == 'tls':
+                c = smtplib.SMTP_SSL(a['smtpHost'], a['smtpPort'], timeout=25, context=TLS)
+            else:
+                c = smtplib.SMTP(a['smtpHost'], a['smtpPort'], timeout=25)
+                c.ehlo(); c.starttls(context=TLS); c.ehlo()
+            if oauth:
+                c.auth('XOAUTH2', lambda challenge=None: auth_bytes(a['smtpUsername'], password).decode() if challenge is None else '')
+            else:
+                smtp_login(c, a['smtpUsername'], password)
+        except Exception as exc:
+            raise connect_error(exc, a, 'smtp') from None
         yield c
     finally:
         if c:
@@ -298,8 +368,8 @@ def save(account, password):
     try:
         with incoming(a, pw, oauth): pass
         with outgoing(a, pw, oauth): pass
-    except AUTH_ERRORS + (smtplib.SMTPAuthenticationError,) as exc:
-        if google and not oauth and not isinstance(exc, IMAP_ABORT):
+    except ConnectError as exc:
+        if google and not oauth and exc.refused:
             raise ValueError('O Gmail não aceita a senha normal da conta Google. Ative a verificação em duas etapas '
                              'e crie uma senha de app (16 letras) em myaccount.google.com/apppasswords.')
         raise
@@ -1377,7 +1447,7 @@ def main():
             exc = ValueError('O servidor recusou o acesso. Confira o usuário e a senha (ou senha de app).')
         # Only our own messages are plain ValueError: subclasses such as
         # ssl.SSLCertVerificationError or UnicodeError carry raw library text
-        message = str(exc) if type(exc) is ValueError else {
+        message = str(exc) if type(exc) in (ValueError, ConnectError) else {
             'SSLCertVerificationError': 'O certificado do servidor não é válido.',
             'TimeoutError': 'O servidor demorou para responder. Tente novamente.',
             'gaierror': 'Servidor não encontrado. Confira o endereço e a conexão.',

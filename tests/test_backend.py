@@ -280,7 +280,7 @@ class GmailSaveTest(Isolated):
     def test_refused_login_explains_app_password(self):
         @backend.contextlib.contextmanager
         def refused(a, pw, oauth):
-            raise backend.AUTH_ERRORS[0]('[AUTHENTICATIONFAILED] Invalid credentials')
+            raise backend.ConnectError('recusou', refused=True)
             yield
         with mock.patch.object(backend, 'incoming', refused):
             with self.assertRaisesRegex(ValueError, 'senha de app'):

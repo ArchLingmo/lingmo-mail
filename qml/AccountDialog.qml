@@ -126,6 +126,8 @@ MailPopup {
         function onSetupFailed(error) {
             dialog.waitingGoogle = false
             dialog.errorText = error
+            // The banner is at the top and the password at the bottom
+            scroll.contentItem.contentY = 0
         }
     }
 
@@ -362,13 +364,10 @@ MailPopup {
                 }
 
                 Label { text: qsTr("Senha"); color: LingmoUI.Theme.textColor; font.pointSize: LingmoUI.Units.fontBody }
-                TextField {
+                PasswordField {
                     id: passwordField
                     Layout.fillWidth: true
-                    echoMode: TextInput.Password
-                    passwordCharacter: "•"
                     placeholderText: qsTr("Senha ou senha de app")
-                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhHiddenText
                     enabled: !Mail.setupBusy
                     onAccepted: if (connectButton.enabled) connectButton.clicked()
                 }
@@ -430,6 +429,7 @@ MailPopup {
                     dialog.next()
                 } else {
                     dialog.errorText = ""
+                    dialog.infoText = ""   // about the search, not about this test
                     Mail.saveAccount(dialog.account(), passwordField.text)
                 }
             }

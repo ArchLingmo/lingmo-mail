@@ -9,6 +9,7 @@
         <file>qml/ComposerDialog.qml</file>
         <file>qml/MailPopup.qml</file>
         <file>qml/ConfirmDialog.qml</file>
+        <file>qml/PasswordField.qml</file>
         <file>qml/SetupGuide.qml</file>
         <file>qml/RecipientField.qml</file>
         <file>qml/RulesPage.qml</file>

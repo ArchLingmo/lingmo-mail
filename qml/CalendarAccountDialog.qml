@@ -232,13 +232,10 @@ MailPopup {
             }
 
             Label { text: qsTr("Senha de app"); color: LingmoUI.Theme.textColor; font.pointSize: LingmoUI.Units.fontBody }
-            TextField {
+            PasswordField {
                 id: passwordField
                 Layout.fillWidth: true
-                echoMode: TextInput.Password
-                passwordCharacter: "•"
                 placeholderText: dialog.provider === "other" ? qsTr("Senha ou senha de app") : qsTr("Senha de app")
-                inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText | Qt.ImhHiddenText
                 onAccepted: if (connectButton.enabled) connectButton.clicked()
             }
 
